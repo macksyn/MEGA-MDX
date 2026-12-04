@@ -20,7 +20,7 @@
  * and ALWAYS recomputed from the lock records, never incremented, so a crash
  * can't make it drift. Games and loans keep reading getJackpotPool() and
  * simply see a bigger pool. (Plain savings are NOT lent out — they stay held
- * 1:1, see lib/bankLedger.ts. Only members who choose to lock take part.)
+ * 70:30, see lib/bankLedger.ts. Only members who choose to lock take part.)
  *
  * Interest is a promise: at maturity it is paid out of the house pool even if
  * that pushes the bank below its floor (payFromReserve). The bank is then
@@ -56,17 +56,17 @@ export interface LockPlan {
 }
 
 export const LOCK_CONFIG = {
-  RESERVE_REQUIREMENT: 0.5,     // share of locked principal held back (never lent or paid out)
+  RESERVE_REQUIREMENT: 0.3,     // share of locked principal held back (never lent or paid out)
   MIN_LOCK: 50,
   MAX_PER_MEMBER: 25_000,       // total a single member can have locked at once
   MAX_TOTAL: 100_000,           // total the bank will hold in locks at once
-  BREAK_FEE_RATE: 0.03,         // early-break fee, % of principal (interest is forfeited on top)
+  BREAK_FEE_RATE: 0.10,         // early-break fee, % of principal (interest is forfeited on top)
   RECOVERY_MIN_AGE_MS: 2 * 60_000,
   PLANS: [
-    { id: 'quick', name: 'Quick Lock',        emoji: '🌱', days: 14,  rate: 0.015, tagline: 'A short first step' },
-    { id: 'm1',    name: 'Safelock 1 Month',  emoji: '🔒', days: 30,  rate: 0.04,  tagline: 'Steady monthly saving' },
-    { id: 'm3',    name: 'Safelock 3 Months', emoji: '🏦', days: 90,  rate: 0.13,  tagline: 'Best for a quarter-long goal' },
-    { id: 'm6',    name: 'Safelock 6 Months', emoji: '💎', days: 180, rate: 0.30,  tagline: 'Highest return for patient savers' },
+    { id: 'quick', name: 'Quick Lock',        emoji: '🌱', days: 14,  rate: 0.020, tagline: 'A short first step' },
+    { id: 'm1',    name: 'Safelock 1 Month',  emoji: '🔒', days: 30,  rate: 0.09,  tagline: 'Steady monthly saving' },
+    { id: 'm3',    name: 'Safelock 3 Months', emoji: '🏦', days: 90,  rate: 0.18,  tagline: 'Best for a quarter-long goal' },
+    { id: 'm6',    name: 'Safelock 6 Months', emoji: '💎', days: 180, rate: 0.35,  tagline: 'Highest return for patient savers' },
   ] as LockPlan[],
 };
 
