@@ -1,6 +1,6 @@
 {
   "name": "groq-ai",
-  "version": "6.0.0",
+  "version": "7.0.0",
   "description": "High performance multi-device WhatsApp bot",
   "type": "module",
   "main": "dist/index.js",
@@ -51,7 +51,7 @@
   "author": "Alex Macksyn",
   "dependencies": {
     "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@whiskeysockets/baileys": "^7.0.1",
     "acrcloud": "^1.4.0",
     "api-qasim": "^3.2.10",
     "awesome-phonenumber": "^5.9.0",
@@ -108,6 +108,6 @@
     "protobufjs@7.6.5": true,
     "better-sqlite3@12.6.2": true,
     "sharp@0.35.3": true,
-    "@whiskeysockets/baileys@7.0.0-rc14": true
+    "@whiskeysockets/baileys@7.0.1": true
   }
 }
