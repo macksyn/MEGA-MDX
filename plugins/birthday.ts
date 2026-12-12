@@ -93,11 +93,15 @@ let busListenerRegistered = false;
 // it never polls on ordinary days with nothing scheduled.
 
 const GUARD_TICK_MS     = 60 * 1000; // how often the guard checks in, once armed
-const GUARD_MAX_RETRIES = 30;        // ~30 attempts (30 min) per task before giving up for the day
+const GUARD_MAX_RETRIES = 60;        // real send attempts per task per day before giving up (~1 hour of ticks)
 
 let guardInterval: NodeJS.Timeout | null = null;
 let guardDate:     string | null         = null;
 let guardTicking                          = false; // prevents overlapping ticks
+
+// Always the most recent live socket. The guard's setInterval used to capture the socket it was
+// armed with; after a reconnect that socket is dead and every send failed silently.
+let currentSock: any = null;
 
 const wishRetryCounts:     Record<string, number> = {};
 const reminderRetryCounts: Record<string, number> = {};
@@ -354,41 +358,65 @@ function countBirthdaysExactDay(allBdays: Record<string, BirthdayDoc>, daysAhead
 
 // ── Wish / reminder log helpers ───────────────────────────────────────────────
 
-async function hasWishedToday(userId: string): Promise<boolean> {
+async function getWishEntry(userId: string): Promise<any | null> {
   try {
     const today = moment.tz(TIMEZONE).format('YYYY-MM-DD');
-    const log   = await dbWishesLog.get('log') || {};
-    return !!((log as any)[today]?.[userId]);
+    const log   = (await dbWishesLog.get('log') || {}) as any;
+    return log[today]?.[userId] || null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-async function markWishedToday(userId: string, name: string, successfulSends: number): Promise<void> {
+// "Done" means every configured destination got the wish. Old log entries have no
+// `complete` flag and are treated as done.
+async function hasWishedToday(userId: string): Promise<boolean> {
+  const entry = await getWishEntry(userId);
+  return !!entry && entry.complete !== false;
+}
+
+async function saveWishEntry(userId: string, name: string, delivered: string[], complete: boolean): Promise<void> {
   try {
-    const today  = moment.tz(TIMEZONE).format('YYYY-MM-DD');
-    const log    = (await dbWishesLog.get('log') || {}) as any;
+    const today = moment.tz(TIMEZONE).format('YYYY-MM-DD');
+    const log   = (await dbWishesLog.get('log') || {}) as any;
     if (!log[today]) log[today] = {};
-    log[today][userId] = { name, timestamp: new Date().toISOString(), successfulSends };
+    log[today][userId] = {
+      name,
+      timestamp:       new Date().toISOString(),
+      successfulSends: delivered.length,
+      delivered,
+      complete,
+    };
     await dbWishesLog.set('log', log);
-  } catch {}
+  } catch (e: any) {
+    printLog('error', `[BIRTHDAY] saveWishEntry error: ${e.message}`);
+  }
+}
+
+async function getReminderEntry(reminderKey: string): Promise<any | null> {
+  try {
+    const log = (await dbRemindersLog.get('log') || {}) as any;
+    return log[reminderKey] || null;
+  } catch {
+    return null;
+  }
 }
 
 async function hasReminderSent(reminderKey: string): Promise<boolean> {
-  try {
-    const log = (await dbRemindersLog.get('log') || {}) as any;
-    return !!log[reminderKey];
-  } catch {
-    return false;
-  }
+  const entry = await getReminderEntry(reminderKey);
+  return !!entry && entry.complete !== false;
 }
 
-async function markReminderSent(reminderKey: string, userId: string, daysAhead: number): Promise<void> {
+async function saveReminderEntry(
+  reminderKey: string, userId: string, daysAhead: number, delivered: string[], complete: boolean
+): Promise<void> {
   try {
     const log        = (await dbRemindersLog.get('log') || {}) as any;
-    log[reminderKey] = { userId, daysAhead, timestamp: new Date().toISOString() };
+    log[reminderKey] = { userId, daysAhead, timestamp: new Date().toISOString(), delivered, complete };
     await dbRemindersLog.set('log', log);
-  } catch {}
+  } catch (e: any) {
+    printLog('error', `[BIRTHDAY] saveReminderEntry error: ${e.message}`);
+  }
 }
 
 async function runCleanup(): Promise<void> {
@@ -516,94 +544,218 @@ async function getGroupParticipants(sock: any, groupId: string): Promise<string[
 
 // ── Scheduler tasks ───────────────────────────────────────────────────────────
 
-async function runBirthdayWishes(sock: any): Promise<void> {
-  if (!birthdaySettings.enableAutoWishes) return;
-  const todaysBirthdays = await getTodaysBirthdays();
-  if (todaysBirthdays.length === 0) return;
+interface RunSummary {
+  people:    number;   // birthdays in scope for this run
+  attempted: number;   // destinations we tried to send to
+  delivered: number;   // destinations that succeeded
+  failed:    number;   // destinations that failed
+  skipped:   number;   // people already fully handled earlier today
+  notes:     string[]; // human-readable reasons / failures
+}
 
-  for (const person of todaysBirthdays) {
+const newSummary = (): RunSummary => ({ people: 0, attempted: 0, delivered: 0, failed: 0, skipped: 0, notes: [] });
+const sleep      = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+function isSockUsable(sock: any): boolean {
+  if (!sock) return false;
+  try {
+    const ws = sock.ws;
+    if (ws && (ws.isClosed === true || ws.isClosing === true)) return false;
+  } catch {}
+  return true;
+}
+
+function wishGroups(): string[] {
+  return birthdaySettings.enableGroupReminders ? birthdaySettings.reminderGroups : [];
+}
+function hasWishDestinations(): boolean {
+  return birthdaySettings.enablePrivateReminders || wishGroups().length > 0;
+}
+function hasReminderDestinations(): boolean {
+  return birthdaySettings.enableGroupReminders && birthdaySettings.reminderGroups.length > 0;
+}
+
+// Sends an image if there is one; if the image send fails (dead/blocked URL), falls back to text
+// so a bad photo link can never swallow the wish.
+async function sendWish(sock: any, jid: string, text: string, imageUrl?: string, mentions?: string[]): Promise<boolean> {
+  const extra = mentions ? { mentions } : {};
+  if (imageUrl) {
+    if (await safeSend(sock, jid, { image: { url: imageUrl }, caption: text, ...extra })) return true;
+    printLog('warning', `[BIRTHDAY] Image send to ${jid.split('@')[0]} failed — falling back to text`);
+  }
+  return safeSend(sock, jid, { text, ...extra });
+}
+
+async function sendPrivateWish(sock: any, person: BirthdayDoc): Promise<boolean> {
+  const text =
+    `🎉 *HAPPY BIRTHDAY ${person.name}!* 🎉\n\n` +
+    `Today is your special day! 🎂\n\n` +
+    `Wishing you all the happiness in the world! ✨🎈\n\n` +
+    `👏 From all of us at GIST HQ!`;
+
+  if (await sendWish(sock, person.userId, text, person.birthdayImageUrl)) return true;
+
+  // @lid JIDs sometimes can't be messaged directly — retry via the stored phone number.
+  if (person.phone) {
+    const phoneJid = `${person.phone}@s.whatsapp.net`;
+    if (phoneJid !== person.userId) return sendWish(sock, phoneJid, text, person.birthdayImageUrl);
+  }
+  return false;
+}
+
+async function runBirthdayWishes(sock: any, force = false): Promise<RunSummary> {
+  const summary = newSummary();
+
+  if (!force && !birthdaySettings.enableAutoWishes) {
+    summary.notes.push('Auto wishes are turned off in settings.');
+    return summary;
+  }
+
+  const todays = await getTodaysBirthdays();
+  summary.people = todays.length;
+  if (todays.length === 0) {
+    summary.notes.push(`No birthdays today (${moment.tz(TIMEZONE).format('MMM D')}, ${TIMEZONE}).`);
+    return summary;
+  }
+  if (!hasWishDestinations()) {
+    summary.notes.push('No destinations: private wishes are off and no group is set for group wishes.');
+    return summary;
+  }
+
+  const groups    = wishGroups();
+  const privateOn = birthdaySettings.enablePrivateReminders;
+
+  for (const person of todays) {
     try {
-      if (await hasWishedToday(person.userId)) continue;
-      let sent = 0;
-
-      if (birthdaySettings.enablePrivateReminders) {
-        const privateWishText =
-          `🎉 *HAPPY BIRTHDAY ${person.name}!* 🎉\n\n` +
-          `Today is your special day! 🎂\n\n` +
-          `Wishing you all the happiness in the world! ✨🎈\n\n` +
-          `👏 From all of us at GIST HQ!`;
-
-        const privateMsg: any = person.birthdayImageUrl
-          ? { image: { url: person.birthdayImageUrl }, caption: privateWishText }
-          : { text: privateWishText };
-
-        const ok = await safeSend(sock, person.userId, privateMsg);
-        if (ok) sent++;
-        await new Promise(r => setTimeout(r, 3000));
+      const entry = force ? null : await getWishEntry(person.userId);
+      if (entry && entry.complete !== false) {
+        summary.skipped++;
+        summary.notes.push(`${person.name}: already wished today (use force to resend).`);
+        continue;
       }
 
-      if (birthdaySettings.enableGroupReminders && birthdaySettings.reminderGroups.length > 0) {
-        const wishMsg = getBirthdayWishMessage(person);
-        for (const groupId of birthdaySettings.reminderGroups) {
-          const participants = await getGroupParticipants(sock, groupId);
-          const mentions     = [...new Set([person.userId, ...participants])];
+      const delivered: string[] = [...(entry?.delivered || [])];
+      const wanted:    string[] = [...(privateOn ? ['dm'] : []), ...groups];
 
-          const groupMsg: any = person.birthdayImageUrl
-            ? { image: { url: person.birthdayImageUrl }, caption: wishMsg, mentions }
-            : { text: wishMsg, mentions };
-
-          const ok = await safeSend(sock, groupId, groupMsg);
-          if (ok) sent++;
-          await new Promise(r => setTimeout(r, 5000));
-        }
+      if (privateOn && !delivered.includes('dm')) {
+        summary.attempted++;
+        if (await sendPrivateWish(sock, person)) { delivered.push('dm'); summary.delivered++; }
+        else { summary.failed++; summary.notes.push(`${person.name}: private wish failed.`); }
+        await sleep(3000);
       }
 
-      if (sent > 0) await markWishedToday(person.userId, person.name, sent);
-      await new Promise(r => setTimeout(r, 8000));
+      for (const groupId of groups) {
+        if (delivered.includes(groupId)) continue;
+        summary.attempted++;
+        const participants = await getGroupParticipants(sock, groupId);
+        const mentions     = [...new Set([person.userId, ...participants])];
+        const ok = await sendWish(sock, groupId, getBirthdayWishMessage(person), person.birthdayImageUrl, mentions);
+        if (ok) { delivered.push(groupId); summary.delivered++; }
+        else { summary.failed++; summary.notes.push(`${person.name}: failed to send to group ${groupId.split('@')[0]}.`); }
+        await sleep(5000);
+      }
+
+      // Only counts as "done" once EVERY destination got it; partial progress is saved so
+      // retries only resend what's missing (no duplicates, no silent skips).
+      if (delivered.length > 0) {
+        await saveWishEntry(person.userId, person.name, delivered, wanted.every(d => delivered.includes(d)));
+      }
+      await sleep(8000);
     } catch (e: any) {
+      summary.failed++;
+      summary.notes.push(`${person.name}: ${e.message}`);
       printLog('error', `[BIRTHDAY] Error processing birthday for ${person.name}: ${e.message}`);
     }
   }
+  return summary;
 }
 
-async function runBirthdayReminders(sock: any, daysAhead: number): Promise<void> {
-  if (!birthdaySettings.enableReminders) return;
-  if (!birthdaySettings.reminderDays.includes(daysAhead)) return;
+async function runBirthdayReminders(sock: any, daysAhead: number, force = false): Promise<RunSummary> {
+  const summary = newSummary();
+
+  if (!force && !birthdaySettings.enableReminders) {
+    summary.notes.push('Reminders are turned off in settings.');
+    return summary;
+  }
+  if (!force && !birthdaySettings.reminderDays.includes(daysAhead)) {
+    summary.notes.push(`${daysAhead}-day reminders aren't in your reminder days [${birthdaySettings.reminderDays.join(', ')}].`);
+    return summary;
+  }
+
   const upcoming = await getUpcomingBirthdays(daysAhead);
-  if (upcoming.length === 0) return;
-  const today = moment.tz(TIMEZONE).format('YYYY-MM-DD');
+  summary.people = upcoming.length;
+  if (upcoming.length === 0) {
+    const target = moment.tz(TIMEZONE).add(daysAhead, 'days').format('MMM D');
+    summary.notes.push(`Nobody has a birthday exactly ${daysAhead} day(s) from today (${target}).`);
+    return summary;
+  }
+  if (!hasReminderDestinations()) {
+    summary.notes.push('No reminder groups are set (or group reminders are off) — nowhere to send. Use .birthday groups.');
+    return summary;
+  }
+
+  const today  = moment.tz(TIMEZONE).format('YYYY-MM-DD');
+  const groups = birthdaySettings.reminderGroups;
 
   for (const person of upcoming) {
     const reminderKey = `${today}-${person.userId}-${daysAhead}`;
     try {
-      if (await hasReminderSent(reminderKey)) continue;
-      const reminderMsg = getReminderMessage(person, daysAhead);
-      if (birthdaySettings.enableGroupReminders && birthdaySettings.reminderGroups.length > 0) {
-        for (const groupId of birthdaySettings.reminderGroups) {
-          const participants = await getGroupParticipants(sock, groupId);
-          const mentions     = [...new Set([person.userId, ...participants])];
-          await safeSend(sock, groupId, { text: reminderMsg, mentions });
-          await new Promise(r => setTimeout(r, 3000));
-        }
+      const entry = force ? null : await getReminderEntry(reminderKey);
+      if (entry && entry.complete !== false) {
+        summary.skipped++;
+        summary.notes.push(`${person.name}: ${daysAhead}-day reminder already sent today (use force to resend).`);
+        continue;
       }
-      await markReminderSent(reminderKey, person.userId, daysAhead);
+
+      const delivered: string[] = [...(entry?.delivered || [])];
+      const reminderMsg = getReminderMessage(person, daysAhead);
+
+      for (const groupId of groups) {
+        if (delivered.includes(groupId)) continue;
+        summary.attempted++;
+        const participants = await getGroupParticipants(sock, groupId);
+        const mentions     = [...new Set([person.userId, ...participants])];
+        if (await safeSend(sock, groupId, { text: reminderMsg, mentions })) {
+          delivered.push(groupId);
+          summary.delivered++;
+        } else {
+          summary.failed++;
+          summary.notes.push(`${person.name}: failed to send to group ${groupId.split('@')[0]}.`);
+        }
+        await sleep(3000);
+      }
+
+      // Previously this was marked "sent" even when every send failed — that was the silent skip.
+      if (delivered.length > 0) {
+        await saveReminderEntry(reminderKey, person.userId, daysAhead, delivered, groups.every(g => delivered.includes(g)));
+      }
     } catch (e: any) {
+      summary.failed++;
+      summary.notes.push(`${person.name}: ${e.message}`);
       printLog('error', `[BIRTHDAY] Error sending reminder for ${person.name}: ${e.message}`);
     }
   }
+  return summary;
+}
+
+function formatForceResult(label: string, s: RunSummary): string {
+  const notes = s.notes.length ? '\n\n' + s.notes.map(n => `• ${n}`).join('\n') : '';
+  if (s.attempted === 0) {
+    return `⚠️ *${label}: nothing was sent.*${notes || '\n\n• Nothing to do.'}`;
+  }
+  const head = s.failed === 0 ? '✅' : '⚠️';
+  return `${head} *${label}:* delivered ${s.delivered}/${s.attempted} send(s) for ${s.people} birthday(s).${notes}`;
 }
 
 // ── Self-arming daily guard ────────────────────────────────────────────────────
 //
-// Design: instead of relying purely on exact-minute `at:` triggers (which can be
-// silently skipped by a cron hiccup, a blocked event loop, or a process restart
-// timing gap), a lightweight once-a-day check decides whether *today* has any
-// wish or reminder due at all. Most days it won't, and nothing further happens.
-// On a day that does have something due, it arms an internal retry loop that
-// ticks every minute, using the existing hasWishedToday/hasReminderSent dedup
-// logs to know what's still outstanding, and disarms itself the instant
-// everything for that date is done (or after a retry cap) — so there's no
-// standing background poll on ordinary days.
+// Dormant by default. A cheap check (every 15 min, plus at startup) asks "is anything
+// still unsent today?". Only if so does it start ticking every minute; it disarms the
+// moment everything is confirmed delivered (or retries are exhausted).
+//
+// Why every 15 min instead of once at 00:01: a single exact-minute cron was the one thing
+// that could still be missed (restart, event-loop stall, cron timezone differences) and
+// then nothing re-armed the guard until the next day.
 
 function stopGuard(reason: string): void {
   if (guardInterval) {
@@ -614,78 +766,83 @@ function stopGuard(reason: string): void {
   guardDate = null;
 }
 
-async function guardTick(sock: any): Promise<void> {
+interface PendingWork {
+  wishes:    BirthdayDoc[];
+  reminders: { days: number; people: BirthdayDoc[] }[];
+}
+
+// What is still unsent today, ignoring time-of-day. Tasks with no destination, or that have
+// used up their retries, are not "pending" (otherwise the guard would tick forever).
+async function computePending(): Promise<PendingWork> {
+  const today   = moment.tz(TIMEZONE).format('YYYY-MM-DD');
+  const pending: PendingWork = { wishes: [], reminders: [] };
+
+  if (birthdaySettings.enableAutoWishes && hasWishDestinations()
+      && (wishRetryCounts[`wishes_${today}`] || 0) < GUARD_MAX_RETRIES) {
+    for (const p of await getTodaysBirthdays()) {
+      if (!(await hasWishedToday(p.userId))) pending.wishes.push(p);
+    }
+  }
+
+  if (birthdaySettings.enableReminders && hasReminderDestinations()) {
+    for (const days of birthdaySettings.reminderDays) {
+      if ((reminderRetryCounts[`reminder_${days}_${today}`] || 0) >= GUARD_MAX_RETRIES) continue;
+      const people: BirthdayDoc[] = [];
+      for (const p of await getUpcomingBirthdays(days)) {
+        if (!(await hasReminderSent(`${today}-${p.userId}-${days}`))) people.push(p);
+      }
+      if (people.length > 0) pending.reminders.push({ days, people });
+    }
+  }
+  return pending;
+}
+
+async function guardTick(): Promise<void> {
   if (guardTicking) return; // avoid overlapping ticks if a send is still in flight
   guardTicking = true;
 
   try {
     const today = moment.tz(TIMEZONE).format('YYYY-MM-DD');
 
-    // Date rolled over while armed — stop; the daily arm-check will re-evaluate the new day.
+    // Date rolled over while armed — stop; the next 15-min check re-evaluates the new day.
     if (guardDate !== today) {
       stopGuard('date rolled over');
       return;
     }
 
-    const currentTime = moment.tz(TIMEZONE).format('HH:mm');
-    let stillPending   = false;
-
-    // ── Wishes ──
-    if (birthdaySettings.enableAutoWishes) {
-      const todays = await getTodaysBirthdays();
-      const unsent = [];
-      for (const p of todays) {
-        if (!(await hasWishedToday(p.userId))) unsent.push(p);
-      }
-
-      if (unsent.length > 0) {
-        if (currentTime >= birthdaySettings.wishTime) {
-          const key = `wishes_${today}`;
-          wishRetryCounts[key] = (wishRetryCounts[key] || 0) + 1;
-          if (wishRetryCounts[key] <= GUARD_MAX_RETRIES) {
-            stillPending = true;
-            printLog('info', `[BIRTHDAY] Guard: ${unsent.length} unsent wish(es), attempt ${wishRetryCounts[key]}/${GUARD_MAX_RETRIES}`);
-            await runBirthdayWishes(sock);
-          } else {
-            printLog('warning', `[BIRTHDAY] Guard: giving up on wishes for ${today} after ${GUARD_MAX_RETRIES} attempts`);
-          }
-        } else {
-          // wishTime hasn't arrived yet today — keep the guard alive, nothing to send yet
-          stillPending = true;
-        }
-      }
-    }
-
-    // ── Reminders ──
-    if (birthdaySettings.enableReminders) {
-      for (const days of birthdaySettings.reminderDays) {
-        const upcoming = await getUpcomingBirthdays(days);
-        const unsent   = [];
-        for (const p of upcoming) {
-          const reminderKey = `${today}-${p.userId}-${days}`;
-          if (!(await hasReminderSent(reminderKey))) unsent.push(p);
-        }
-
-        if (unsent.length > 0) {
-          if (currentTime >= birthdaySettings.reminderTime) {
-            const key = `reminder_${days}_${today}`;
-            reminderRetryCounts[key] = (reminderRetryCounts[key] || 0) + 1;
-            if (reminderRetryCounts[key] <= GUARD_MAX_RETRIES) {
-              stillPending = true;
-              printLog('info', `[BIRTHDAY] Guard: ${unsent.length} unsent ${days}-day reminder(s), attempt ${reminderRetryCounts[key]}/${GUARD_MAX_RETRIES}`);
-              await runBirthdayReminders(sock, days);
-            } else {
-              printLog('warning', `[BIRTHDAY] Guard: giving up on ${days}-day reminders for ${today} after ${GUARD_MAX_RETRIES} attempts`);
-            }
-          } else {
-            stillPending = true;
-          }
-        }
-      }
-    }
-
-    if (!stillPending) {
+    const pending = await computePending();
+    if (pending.wishes.length === 0 && pending.reminders.length === 0) {
       stopGuard(`all tasks for ${today} complete`);
+      return;
+    }
+
+    // Disconnected / reconnecting: wait without burning a retry.
+    const sock = currentSock;
+    if (!isSockUsable(sock)) {
+      printLog('warning', '[BIRTHDAY] Guard: connection not ready, waiting');
+      return;
+    }
+
+    const currentTime = moment.tz(TIMEZONE).format('HH:mm');
+
+    if (pending.wishes.length > 0 && currentTime >= birthdaySettings.wishTime) {
+      const key = `wishes_${today}`;
+      wishRetryCounts[key] = (wishRetryCounts[key] || 0) + 1;
+      printLog('info', `[BIRTHDAY] Guard: ${pending.wishes.length} unsent wish(es), attempt ${wishRetryCounts[key]}/${GUARD_MAX_RETRIES}`);
+      const s = await runBirthdayWishes(sock);
+      if (s.failed > 0) printLog('warning', `[BIRTHDAY] Guard: wishes — ${s.failed} send(s) failed: ${s.notes.join(' | ')}`);
+      if (wishRetryCounts[key] >= GUARD_MAX_RETRIES) printLog('warning', `[BIRTHDAY] Guard: giving up on wishes for ${today}`);
+    }
+
+    if (currentTime >= birthdaySettings.reminderTime) {
+      for (const r of pending.reminders) {
+        const key = `reminder_${r.days}_${today}`;
+        reminderRetryCounts[key] = (reminderRetryCounts[key] || 0) + 1;
+        printLog('info', `[BIRTHDAY] Guard: ${r.people.length} unsent ${r.days}-day reminder(s), attempt ${reminderRetryCounts[key]}/${GUARD_MAX_RETRIES}`);
+        const s = await runBirthdayReminders(sock, r.days);
+        if (s.failed > 0) printLog('warning', `[BIRTHDAY] Guard: ${r.days}-day reminders — ${s.failed} send(s) failed: ${s.notes.join(' | ')}`);
+        if (reminderRetryCounts[key] >= GUARD_MAX_RETRIES) printLog('warning', `[BIRTHDAY] Guard: giving up on ${r.days}-day reminders for ${today}`);
+      }
     }
   } catch (e: any) {
     printLog('error', `[BIRTHDAY] Guard tick error: ${e.message}`);
@@ -694,44 +851,31 @@ async function guardTick(sock: any): Promise<void> {
   }
 }
 
-// Cheap once-a-day (and once-per-restart) check: is anything due today at all?
-// If not, the guard stays dormant — no polling happens until this is called again.
 async function armGuardIfNeeded(sock: any): Promise<void> {
+  if (sock) currentSock = sock; // refresh first, so an already-armed guard also picks up a new socket
   if (!birthdaySettings.loaded) await loadSettings();
 
   const today = moment.tz(TIMEZONE).format('YYYY-MM-DD');
+  if (guardInterval && guardDate === today) return; // already armed for today
 
-  // Already armed for today — nothing to do.
-  if (guardInterval && guardDate === today) return;
+  const pending = await computePending();
+  if (pending.wishes.length === 0 && pending.reminders.length === 0) return; // nothing to do — stay dormant
 
-  const todaysBirthdays = birthdaySettings.enableAutoWishes ? await getTodaysBirthdays() : [];
-
-  let anyReminderDue = false;
-  if (birthdaySettings.enableReminders) {
-    for (const days of birthdaySettings.reminderDays) {
-      const upcoming = await getUpcomingBirthdays(days);
-      if (upcoming.length > 0) { anyReminderDue = true; break; }
-    }
-  }
-
-  if (todaysBirthdays.length === 0 && !anyReminderDue) {
-    return; // nothing due today — stay dormant
-  }
+  if (guardInterval) { clearInterval(guardInterval); guardInterval = null; } // stale interval from an earlier date
 
   guardDate = today;
-  delete wishRetryCounts[`wishes_${today}`];
-  printLog('info', `[BIRTHDAY] Guard armed for ${today} — ${todaysBirthdays.length} birthday(s) today, reminder(s) due: ${anyReminderDue}`);
+  printLog('info', `[BIRTHDAY] Guard armed for ${today} — ${pending.wishes.length} wish(es) and ${pending.reminders.length} reminder group(s) pending`);
 
-  guardInterval = setInterval(() => { void guardTick(sock); }, GUARD_TICK_MS);
-  await guardTick(sock); // check immediately in case we armed at/after the scheduled time
+  guardInterval = setInterval(() => { void guardTick(); }, GUARD_TICK_MS);
+  await guardTick(); // check immediately in case we armed at/after the scheduled time
 }
 
 // ── Schedules — managed by pluginLoader.start() ───────────────────────────────
 
 export const schedules = [
   {
-    // Fires once, right after midnight WAT — decides whether today needs the guard at all.
-    cron: '1 0 * * *',
+    // Cheap dormant check every 15 minutes (also hands us the loader's current socket).
+    cron: '*/15 * * * *',
     handler: async (sock: any) => {
       await armGuardIfNeeded(sock);
     },
@@ -747,6 +891,7 @@ export const schedules = [
 // ── onLoad ────────────────────────────────────────────────────────────────────
 
 async function onLoad(sock: any): Promise<void> {
+  currentSock = sock;
   await loadSettings();
   await armGuardIfNeeded(sock);
 
@@ -1089,16 +1234,16 @@ async function handleForce(sock: any, message: any, chatId: string, senderId: st
   if (type === 'wishes') {
     await sock.sendMessage(chatId, { text: '🔧 Forcing birthday wishes...' }, { quoted: message });
     delete wishRetryCounts[`wishes_${today}`];
-    await runBirthdayWishes(sock);
-    return sock.sendMessage(chatId, { text: '✅ Forced birthday wishes completed!' }, { quoted: message });
+    const s = await runBirthdayWishes(sock, true);
+    return sock.sendMessage(chatId, { text: formatForceResult('Wishes', s) }, { quoted: message });
   }
   if (type === 'reminders') {
     const days = args[1] ? parseInt(args[1]) : 7;
     if (isNaN(days)) return sock.sendMessage(chatId, { text: '❌ Invalid days parameter' }, { quoted: message });
     await sock.sendMessage(chatId, { text: `🔧 Forcing ${days}-day reminders...` }, { quoted: message });
     delete reminderRetryCounts[`reminder_${days}_${today}`];
-    await runBirthdayReminders(sock, days);
-    return sock.sendMessage(chatId, { text: `✅ Forced ${days}-day reminders completed!` }, { quoted: message });
+    const s = await runBirthdayReminders(sock, days, true);
+    return sock.sendMessage(chatId, { text: formatForceResult(`${days}-day reminders`, s) }, { quoted: message });
   }
   if (type === 'cleanup') {
     await sock.sendMessage(chatId, { text: '🔧 Running cleanup...' }, { quoted: message });
@@ -1471,6 +1616,7 @@ async function handleBirthdayCommand(sock: any, message: any, args: string[], co
   const senderId = message.key.participant || message.key.remoteJid;
   const isGroup  = chatId.endsWith('@g.us');
 
+  currentSock = sock;
   if (!birthdaySettings.loaded) await loadSettings();
 
   const invokedCmd = (context.userMessage || '').trim().split(/\s+/)[0].replace(/^[.!#\/]/, '');
