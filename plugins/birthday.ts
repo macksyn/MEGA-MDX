@@ -498,11 +498,18 @@ function parseDOB(dobString: string): ParsedBirthday | null {
 function getBirthdayWishMessage(person: BirthdayDoc): string {
   const tag    = `@${person.userId.split('@')[0]}`;
   const wishes = [
-    `🎉🎂 HAPPY BIRTHDAY ${tag}! 🎂🎉\n\nWishing you a day filled with happiness and a year filled with joy! 🎈✨`,
-    `🎊 Happy Birthday to our amazing friend ${tag}! 🎊\n\nMay your special day be surrounded with happiness, filled with laughter! 🎨🎁`,
-    `🌟 It's ${tag}'s Birthday! 🌟\n\n🎂 Another year older, another year wiser, another year more awesome!\nMay all your dreams come true! ✨🎉`,
-    `🎈 BIRTHDAY ALERT! 🎈\n\nIt's ${tag}'s special day! 🎂\nLet's celebrate this wonderful person who brings joy to our group! 🎊🎉`,
-    `🎵 Happy Birthday to you! 🎵\n🎵 Happy Birthday dear ${tag}! 🎵\n\n🎂 Hope your day is as special as you are! 🌟`,
+    `🎉🎂 HAPPY BIRTHDAY ${tag}! 🎂🎉\n\nWishing you a day filled with happiness and a year filled with joy! 🎈✨\n\n🙏 May God keep you and bless every step you take this year.`,
+    `🎊 Happy Birthday to our amazing friend ${tag}! 🎊\n\nMay your special day be surrounded with happiness, filled with laughter! 🎨🎁\n\n🙏 May the Lord crown this new age with good health and sound peace of mind.`,
+    `🌟 It's ${tag}'s Birthday! 🌟\n\n🎂 Another year older, another year wiser, another year more awesome!\nMay all your dreams come true! ✨🎉\n\n💛 You are valued, you are loved, and you are exactly where you need to be.`,
+    `🎈 BIRTHDAY ALERT! 🎈\n\nIt's ${tag}'s special day! 🎂\nLet's celebrate this wonderful person who brings joy to our group! 🎊🎉\n\n🙏 May your light keep shining and may God open doors that no one can shut for you.`,
+    `🎵 Happy Birthday to you! 🎵\n🎵 Happy Birthday dear ${tag}! 🎵\n\n🎂 Hope your day is as special as you are! 🌟\n\n💛 Whatever this year brings, know that you won't walk it alone.`,
+    `🎂 Happy Birthday ${tag}! 🎂\n\n🙏 May God's favour follow you everywhere this year. May He grant you strength where you are tired, wisdom where you are unsure, and joy that nothing can take away. 🎉✨`,
+    `🥳 Today belongs to ${tag}! 🥳\n\nYou make this place better just by being in it. 🎈\n\n💛 Rest assured: the best chapters of your story are still ahead, and good things are already on their way to you. 🌟`,
+    `🎁 Celebrating ${tag} today! 🎁\n\n🙏 May this new year bring you open doors, rich blessings and answered prayers. May every good desire of your heart be met in due season. 🎂✨`,
+    `🌸 Happy Birthday ${tag}! 🌸\n\nYou have come this far by grace, and grace is not done with you yet. 💛\n\n🙏 May God protect your going out and your coming in this year. Enjoy your day to the fullest! 🎉🎂`,
+    `🎊 HAPPY BIRTHDAY ${tag}! 🎊\n\nThank you for being part of this family. 🎈\n\n💛 Know that you are appreciated, you are enough, and your hard work will not go unrewarded.\n🙏 May God bless the works of your hands this year. 🎂`,
+    `🌟 Another year of grace for ${tag}! 🌟\n\n🙏 May your health be strong, your home be peaceful, your finances overflow and your joy be complete. Whatever you are praying for, may it come to pass. 🎉✨`,
+    `🎂 Cheers to ${tag}! 🎂\n\nLife gets sweeter with you in it. 🍰🎈\n\n💛 Don't worry about tomorrow. You are covered, you are guided and you are going to be just fine.\n🙏 Happy Birthday and God bless you! 🎊`,
   ];
   let msg = wishes[Math.floor(Math.random() * wishes.length)];
   if (person.birthday?.age != null) msg += `\n\n🎈 Celebrating ${person.birthday.age + 1} wonderful years! 🎈`;
@@ -586,12 +593,24 @@ async function sendWish(sock: any, jid: string, text: string, imageUrl?: string,
   return safeSend(sock, jid, { text, ...extra });
 }
 
+function getPrivateWishMessage(person: BirthdayDoc): string {
+  const n = person.name;
+  const wishes = [
+    `🎉 *HAPPY BIRTHDAY ${n}!* 🎉\n\nToday is your special day! 🎂\n\nWishing you all the happiness in the world! ✨🎈\n\n🙏 May God bless you and keep you all the days of this new year.`,
+    `🎂 *Happy Birthday ${n}!* 🎂\n\n🙏 May the Lord grant you good health, peace of mind and joy that lasts. May He open doors for you that no one can shut.\n\n💛 You are loved and valued more than you know.`,
+    `🥳 *It's your day, ${n}!* 🥳\n\nThank you for being you. 🎈\n\n💛 Rest assured: you are covered, you are guided, and the best is still ahead of you.\n🙏 God bless you!`,
+    `🌟 *Happy Birthday ${n}!* 🌟\n\n🙏 May this new age bring you answered prayers, divine favour and victory in everything you lay your hands on.\n\n🎁 Enjoy every moment of today! 🎉`,
+    `🎊 *HAPPY BIRTHDAY ${n}!* 🎊\n\nYou have come this far by grace, and grace is not done with you yet. 💛\n\n🙏 May God protect you, provide for you and fill your year with laughter. 🎂✨`,
+    `🌸 *Many happy returns, ${n}!* 🌸\n\n💛 Don't be anxious about anything this year. You are not alone, you are not forgotten, and your efforts will not be in vain.\n\n🙏 May God's peace guard your heart always. 🎈`,
+  ];
+  let msg = wishes[Math.floor(Math.random() * wishes.length)];
+  if (person.birthday?.age != null) msg += `\n\n🎈 Celebrating ${person.birthday.age + 1} wonderful years! 🎈`;
+  msg += `\n\n👏 From all of us at GIST HQ!`;
+  return msg;
+}
+
 async function sendPrivateWish(sock: any, person: BirthdayDoc): Promise<boolean> {
-  const text =
-    `🎉 *HAPPY BIRTHDAY ${person.name}!* 🎉\n\n` +
-    `Today is your special day! 🎂\n\n` +
-    `Wishing you all the happiness in the world! ✨🎈\n\n` +
-    `👏 From all of us at GIST HQ!`;
+  const text = getPrivateWishMessage(person);
 
   if (await sendWish(sock, person.userId, text, person.birthdayImageUrl)) return true;
 
