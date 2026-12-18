@@ -12,7 +12,8 @@
 
 export type SongIntent =
     | { kind: 'query'; query: string }
-    | { kind: 'vague' };
+    | { kind: 'reference' }   // "play it" / "play that song": WHICH song depends on the conversation
+    | { kind: 'vague' };      // "play some music": no song at all
 
 const FILLER = /^[\s,.!?-]*(?:hey|hi|yo|abeg|pls|plz|please|bro|boss|oga|man|groq|so|ok|okay|alright|now|then)\b/i;
 const POLITE = /^[\s,.!?-]*(?:(?:can|could|will|would)\s+(?:you|u|ya)|(?:i\s+(?:want|wanna|need)\s+you\s+to)|go\s+ahead\s+and|kindly|just|please|pls|plz|abeg)\b/i;
@@ -27,6 +28,9 @@ const SEND    = new RegExp(`^(?:send|drop|give|get|fetch|find|bring)\\s+(?:me\\s
 const NOT_MUSIC = /^(?:(?:a|the|some|any)\s+)?(?:games?|video\s*games?|football|soccer|chess|ludo|draughts|cards?|ball|basketball|tennis|golf|fifa|pes|cod|pubg|ps\d|xbox|dice|truth|dare|tricks?|jokes?|pranks?|along|dead|fair|around|safe|hide|role|roles|hard\s+to\s+get|dumb|stupid|guitar|piano|drums?|bass|violin|instrument|scrabble|monopoly|wordle|trivia|quiz|with|it\s+(?:cool|safe|down|by\s+ear)|the\s+(?:fool|victim|part|role))\b/i;
 
 const VAGUE = /^(?:(?:(?:the|that|this|a|an|some|any|one)\s+)?(?:song|track|tune|banger|jam|music)s?|a|an|some|any|one|it|that|this|something|anything|something\s+(?:good|nice|chill|fresh|lit))$/i;
+
+// "it", "that", "that song": points back at something said earlier in the chat
+const REFERENCE = /^(?:it|that|this|(?:that|this|the)\s+(?:song|track|tune|banger|jam))$/i;
 
 const TRAILING = /\s+(?:for\s+me|for\s+us|please|pls|plz|abeg|now|right\s+now|asap|again|na|ok|okay|thanks|thank\s+you|bro|boss|oga|man)\s*[.!?]*$/i;
 const ME_US    = /^(?:me|us|for\s+me|for\s+us)\s+/i;
@@ -83,7 +87,7 @@ export function detectSongRequest(text: string): SongIntent | null {
     if (/\bvideo\b/i.test(rest) && !/https?:\/\//i.test(rest)) return null;
 
     const query = clean(rest);
-    if (!query || VAGUE.test(query)) return { kind: 'vague' };
+    if (!query || VAGUE.test(query)) return REFERENCE.test(query) ? { kind: 'reference' } : { kind: 'vague' };
     if (query.split(' ').length > 14 || query.length > 120) return null; // an essay, not a song title
     return { kind: 'query', query };
 }
