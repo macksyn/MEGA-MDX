@@ -11,7 +11,7 @@ import {
 } from '../lib/grudge.js';
 import { fixTags, removeSelfTags, tag, toJid, type Taggable } from '../lib/tag.js';
 import { cleanLocation, cleanResponse, extractUserInfo } from '../lib/chatText.js';
-import { handleSongChat } from './song.js';
+import { handleSongChat, isSongBusy, startSongFromChat } from './song.js';
 import { classifyIntent, compressHistory, extractPreferences, extractQuotedContext, getClarificationHint, getConfidenceLevel, getIntentInstruction, summarizeGroupHistory, summarizeProfile, type ChatIntent } from '../lib/intentRouter.js';
 
 const MONGO_URL    = process.env.MONGO_URL;
@@ -839,6 +839,15 @@ function parseNameFromReply(text: string): string | null {
 
     return null;
 }
+// ----Music Player Detetctor
+
+const PLAY_TAG     = /\[\[\s*PLAY\s*:\s*([^\]]{2,120}?)\s*\]\]/i;
+const PLAY_TAG_ALL = /\[\[\s*PLAY\b[^\]]*\]\]/gi;
+
+function extractPlayTag(raw: string): { text: string; query: string | null } {
+    const query = raw.match(PLAY_TAG)?.[1]?.replace(/["“”]/g, '').replace(/\s+/g, ' ').trim() || null;
+    return { text: raw.replace(PLAY_TAG_ALL, '').trim(), query };
+}
 
 // ── Live query detector ───────────────────────────────────────────────────────
 
@@ -924,6 +933,13 @@ function buildPrompt(
           'or re-explain anything you just said, do NOT restate the topic "just in case," and do NOT add ' +
           'unrelated follow-up advice. '
         : '';
+  
+    const songInstruction = closingRemark ? '' :
+          'You CAN play songs: you send them as audio. When the user clearly asks you to play, send or let them hear a song ' +
+          '(including follow-ups like "play it", or just naming the song after you asked which one), end your reply with ' +
+          '[[PLAY: artist - title]] and keep the rest to one short line like "On it 🎧". Work out the song from the chat ' +
+          'when they say "it" or "that". If you don\'t know which song, ask and do NOT add the tag. Never add the tag for ' +
+          '"do you know song X?", opinions, or lyrics talk. Never say you can\'t play audio. ';
 
     const systemPrompt =
         'You are a wise, laconic, honest and a blunt guy in GHQ WhatsApp group. Name: Groq. ' +
@@ -940,6 +956,7 @@ function buildPrompt(
         groupContextLine +
         quotedContextLine +
         memoryLine + ' ' +
+        songInstruction +
         webInstruction +
         closingInstruction +
         consistencyLine;
@@ -1104,7 +1121,7 @@ async function callChatGPT(
 
 // The provider's thread travels back WITH the reply and is persisted by saveHistory() after the
 // message is sent — it used to be saved (get + set) before this function returned.
-interface AIResult { text: string; thread: ChatGPTThread | null }
+interface AIResult { text: string; thread: ChatGPTThread | null; playQuery: string | null }
 
 async function getAIResponse(
     userMessage: string,
@@ -1137,6 +1154,11 @@ async function getAIResponse(
     const recordFailure = (name: string) => {
         apiStats[name].count++;
         apiStats[name].lastFailAt = Date.now();
+    };
+
+    const finish = (raw: string, thread: ChatGPTThread | null): AIResult => {
+    const { text, query } = extractPlayTag(raw);
+    return { text: cleanResponse(text) || (query ? 'On it 🎧' : ''), thread, playQuery: query };
     };
 
     // ── Primary: ChatGPT (malvin proxy) ─────────────────────────────────────
@@ -1388,8 +1410,11 @@ export async function handleChatbotResponse(
             // not clearly a song request, so every other message flows on to normal chat untouched.
             // Only the PERSONAL history is updated (not the shared group thread) so one member's song
             // request doesn't leak into other people's replies.
-            const songTurn = await handleSongChat(sock, message, chatId, senderId, cleanedMessage);
-            if (songTurn) {
+            const songTurn = await handleSongChat(
+              sock, message, chatId, senderId, cleanedMessage,
+              userMessages.length > 0 || !!extractQuotedContext(message)
+);          if (songTurn) {
+              
                 const who = profile.name || liveName(sock, senderId) || 'member';
                 const msg = cleanedMessage.length > HISTORY_TURN_CHAR_LIMIT ? cleanedMessage.slice(0, HISTORY_TURN_CHAR_LIMIT) + '...' : cleanedMessage;
                 await saveHistory(senderId, chatId, [...userMessages, `User (${who}): ${msg}`, `Bot: ${songTurn}`].slice(-8));
@@ -1480,11 +1505,23 @@ export async function handleChatbotResponse(
             const { text: replyText, mentions: replyMentions } = fixTags(
                 selfCleaned, people, { plainIds: wantsSelfTag ? [] : [senderId] }
             );
-            await sock.sendMessage(chatId, { text: replyText, mentions: replyMentions }, { quoted: message });
+            const playQuery = aiResult?.playQuery ?? null;
+            const songBusy  = !!playQuery && isSongBusy(senderId, chatId);
 
+            await sock.sendMessage(chatId, {
+                  text: songBusy ? 'Still sorting your last song 🎧 give me a sec' : replyText,
+                  mentions: replyMentions
+            }, { quoted: message });
+
+              let songNote = '';
+              if (playQuery && !songBusy) {
+              songNote = ` [I sent the song "${playQuery}" as audio]`;
+              startSongFromChat(sock, message, chatId, senderId, playQuery);
+            }
+          
             // Build updated history threads
             const userTurn     = `User (${profile.name || liveName(sock, senderId) || 'member'}): ${cleanedMessage.length > HISTORY_TURN_CHAR_LIMIT ? cleanedMessage.slice(0, HISTORY_TURN_CHAR_LIMIT) + '...' : cleanedMessage}`;
-            const botTurn      = `Bot: ${response.length > HISTORY_TURN_CHAR_LIMIT ? response.slice(0, HISTORY_TURN_CHAR_LIMIT) + '...' : response}`;
+            const botTurn      = `Bot: ${response.length > HISTORY_TURN_CHAR_LIMIT ? response.slice(0, HISTORY_TURN_CHAR_LIMIT) + '...' : response}${songNote}`;
             const personalThread = [...userMessages, userTurn, botTurn].slice(-8);
 
             await Promise.all([
