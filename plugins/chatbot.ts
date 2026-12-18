@@ -1156,11 +1156,12 @@ async function getAIResponse(
         apiStats[name].lastFailAt = Date.now();
     };
 
+        // Pulls the [[PLAY: ...]] tag out of the model's raw reply before it is cleaned and sent.
     const finish = (raw: string, thread: ChatGPTThread | null): AIResult => {
-    const { text, query } = extractPlayTag(raw);
-    return { text: cleanResponse(text) || (query ? 'On it 🎧' : ''), thread, playQuery: query };
+        const { text, query } = extractPlayTag(raw);
+        return { text: cleanResponse(text) || (query ? 'On it 🎧' : ''), thread, playQuery: query };
     };
-
+  
     // ── Primary: ChatGPT (malvin proxy) ─────────────────────────────────────
     // Same system prompt + compressed context every turn (keeps the group-
     // context mixing above intact); the stored chatId/auth just layers the
@@ -1172,7 +1173,7 @@ async function getAIResponse(
             const result = await callChatGPT(prompt, existingThread ?? undefined);
             recordSuccess(PRIMARY_PROVIDER_NAME);
             console.log(`[AI] ${PRIMARY_PROVIDER_NAME} responded (intent=${intent}, closing=${closingRemark}, thread=${existingThread ? 'continued' : 'new'})`);
-            return { text: cleanResponse(result.text), thread: result.thread };
+            return finish(result.text, result.thread);
         } catch (err: any) {
             recordFailure(PRIMARY_PROVIDER_NAME);
             console.log(`[AI] ${PRIMARY_PROVIDER_NAME} failed: ${err?.message}`);
@@ -1187,7 +1188,7 @@ async function getAIResponse(
             const result = await callGroq(FALLBACK_MODEL, systemPrompt, contextBlock, temperature, maxTokens);
             recordSuccess(FALLBACK_MODEL.name);
             console.log(`[AI] ${FALLBACK_MODEL.name} responded (fallback, intent=${intent}, temp=${temperature}, closing=${closingRemark}, maxTokens=${maxTokens})`);
-            return { text: cleanResponse(result.text), thread: null };
+            return finish(result.text, null);
         } catch (err: any) {
             recordFailure(FALLBACK_MODEL.name);
             console.log(`[AI] ${FALLBACK_MODEL.name} failed: ${err?.message}`);
