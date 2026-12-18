@@ -9,6 +9,9 @@
  * their own "starting" reactions/status text when it's set.
  */
 
+import { createRequire } from 'module';
+const require = createRequire(import.meta.url);
+
 import type { BotContext } from '../types.js';
 import { printLog }        from '../lib/print.js';
 import config              from '../config.js';
@@ -35,11 +38,11 @@ function extractUrl(text: string): string | null {
 // Order matters — first match wins.
 
 const DETECTORS: Array<{ regex: RegExp; plugin: string; name: string }> = [
-    { regex: /(?:vt\.tiktok\.com|vm\.tiktok\.com)/i,       plugin: './tiktok.js',    name: 'TikTok'    },
-    { regex: /(?:x\.com|twitter\.com)/i,            plugin: './twitter.js',   name: 'Twitter'   },
+    { regex: /(?:^|[/.@])tiktok\.com/i,                   plugin: './tiktok.js',    name: 'TikTok'    },
+    { regex: /(?:^|[/.@])(?:x|twitter)\.com\//i,          plugin: './twitter.js',   name: 'Twitter'   },
     { regex: /facebook\.com|fb\.watch/i,            plugin: './facebook.js',  name: 'Facebook'  },
     { regex: /instagram\.com|instagr\.am/i,         plugin: './instagram.js', name: 'Instagram' },
-    { regex: /(?:youtube\.com|youtu\.be)/i,         plugin: './video.js',     name: 'YouTube'   },
+    { regex: /(?:^|[/.@])(?:youtube\.com|youtu\.be)(?:[/?]|$)/i, plugin: './video.js', name: 'YouTube' },
     { regex: /mega\.nz/i,                           plugin: './mega.js',      name: 'MEGA'      },
     { regex: /pin\.it/i,                            plugin: './pinterest.js', name: 'Pinterest' },
     { regex: /terabox\.com|1024terabox\.com/i,      plugin: './terabox.js',   name: 'TeraBox'   },
@@ -99,7 +102,7 @@ export default {
     description: 'Universal downloader: auto-detects service and downloads media',
     usage:       '.download <url>',
 
-    async handler(sock: any, message: any, args: string[], context: BotContext): Promise<void> {
+    async handler(sock: any, message: any, args: string[], context: BotContext): Promise<boolean> {
         const chatId   = context.chatId   || message.key.remoteJid;
         const senderId = context.senderId || message.key.participant || message.key.remoteJid;
         const channelInfo = context.channelInfo;
@@ -122,7 +125,7 @@ export default {
             await sock.sendMessage(chatId, {
                 text: '❌ Provide a link to download.\n\nExample: `.download <url>`'
             }, { quoted: message });
-            return;
+            return false;
         }
 
         const normalized = url.trim();
@@ -155,11 +158,12 @@ export default {
                         handler(sock, message, [normalized], delegateCtx)
                     );
                     await editText(sock, chatId, sent.key, `📥 Downloading...\n\n${bar(100)} 100%`, channelInfo);
+                    return true;
                 } catch (err: any) {
                     printLog('error', `[DOWNLOAD] Delegate error (${match.plugin}): ${err.message}`);
                     await editText(sock, chatId, sent.key, `❌ Download failed via ${match.name}: ${err.message}`, channelInfo);
+                    return false;
                 }
-                return;
             }
 
             // No detector matched — try the generic fetch plugin as a last resort
@@ -174,9 +178,11 @@ export default {
                     handler(sock, message, [normalized], delegateCtx)
                 );
                 await editText(sock, chatId, sent.key, `📥 Downloading...\n\n${bar(100)} 100%`, channelInfo);
+                return true;
             } catch (err: any) {
                 printLog('error', `[DOWNLOAD] Fetch fallback error: ${err.message}`);
                 await editText(sock, chatId, sent.key, `❌ Could not download from that link: ${err.message}`, channelInfo);
+                return false;
             }
 
         } catch (error: any) {
@@ -186,6 +192,7 @@ export default {
             } else {
                 await sock.sendMessage(chatId, { text: `❌ Download failed: ${error.message}` }, { quoted: message });
             }
+            return false;
         }
     },
 };
