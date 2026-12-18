@@ -34,7 +34,7 @@ export const DEFAULT_VIDEO_QUALITY = process.env.YT_VIDEO_QUALITY || '480';
 const MB = 1024 * 1024;
 const MAX_VIDEO_INLINE = 64 * MB;   // above this, send as a document instead of a playable video
 const MAX_VIDEO_TOTAL  = 150 * MB;  // above this, give up (and retry at a lower quality)
-const MAX_AUDIO        = 40 * MB;
+const MAX_AUDIO        = 120 * MB; // the API may hand back a full video; we keep only the audio track
 const WARM_WINDOW_MS   = 10 * 60_000; // Render free instances sleep after ~15 min idle
 const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
 
@@ -120,6 +120,12 @@ export function pickBestVideo(videos: any[], query: string, opts: PickOpts): Tra
         score += tokens.filter(t => title.includes(t) || author.includes(t)).length * 2;
 
         if (opts.audioMode) {
+            // "Official Audio" / lyric uploads are small and clean; "Official Video" files are much bigger.
+            if (!/\b(video|mv|clip)\b/.test(q)) {
+                if (/\baudio\b/.test(title)) score += 4;
+                if (/\blyrics?\b|\bvisuali[sz]er\b/.test(title)) score += 2;
+                if (/\b(official\s+(music\s+)?video|music\s+video|mv)\b/.test(title)) score -= 4;
+            }
             for (const { w, re } of UNWANTED) if (re.test(title) && !q.includes(w)) score -= 6;
             if (author.endsWith('- topic')) score += 3;           // clean auto-generated audio
             if (title.includes('official')) score += 1;
@@ -147,7 +153,9 @@ export async function searchYouTube(
     let lastErr: unknown;
     for (let i = 0; i < 2; i++) {
         try {
-            const res: any = await withTimeout(yts(query), 15_000, 'YouTube search');
+            // Ask YouTube for the audio upload too (what you did by hand: "... audio"), unless they want the video.
+            const searchQ = opts.audioMode && !/\b(audio|video|mv|clip)\b/i.test(query) ? `${query} audio` : query;
+            const res: any = await withTimeout(yts(searchQ), 15_000, 'YouTube search');
             return pickBestVideo(res?.videos ?? [], query, {
                 audioMode: opts.audioMode,
                 maxSeconds: opts.maxSeconds ?? (opts.audioMode ? 15 * 60 : 30 * 60),
@@ -222,7 +230,9 @@ export function parseGrabber(data: any, kind: Kind, quality?: string): MediaInfo
     } else {
         const audioOnly = list.filter(f => !f.noAudio);
         if (audioOnly.length) list = audioOnly;
-        const rank = (f: Fmt): number => (f.ext === 'mp3' ? 0 : ['m4a', 'mp4', 'aac'].includes(f.ext) ? 1 : 2);
+        const extRank = (f: Fmt): number =>
+            f.ext === 'mp3' ? 0 : ['m4a', 'aac'].includes(f.ext) ? 1 : f.ext === 'mp4' ? 3 : 2; // .mp4 may carry video
+        const rank = (f: Fmt): number => extRank(f) * 2 + (f.noVideo ? 0 : 1);
         chosen = [...list].sort((a, b) => rank(a) - rank(b))[0]; // stable: keeps API order within a rank
     }
 
@@ -408,13 +418,13 @@ export async function fetchVideo(ytUrl: string, quality: string = DEFAULT_VIDEO_
 
 // ── Public: audio ─────────────────────────────────────────────────────────────
 
-const AUDIO_MIME: Record<string, string> = {
-    mp3: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'audio/mp4', aac: 'audio/aac',
-};
+// Only these play inline in WhatsApp. Everything else (mp4 with a video track, webm/opus, wav, unknown)
+// goes through ffmpeg first.
+const AUDIO_MIME: Record<string, string> = { mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac' };
 
 export interface FetchedAudio {
     info: MediaInfo; filePath: string; ext: string; mimetype: string;
-    asDocument: boolean; temps: string[];
+    asDocument: boolean; temps: string[]; bytes: number;
 }
 
 function runFfmpeg(args: string[], timeoutMs: number): Promise<boolean> {
@@ -430,41 +440,54 @@ function runFfmpeg(args: string[], timeoutMs: number): Promise<boolean> {
     });
 }
 
-async function convertToMp3(input: string): Promise<string | null> {
-    const out = path.join(os.tmpdir(), `ytg-${randomUUID()}.mp3`);
-    const ok = await runFfmpeg(['-y', '-i', input, '-vn', '-c:a', 'libmp3lame', '-b:a', '128k', out], 120_000);
-    if (ok) return out;
+/** Writes an audio-only copy of `input` (video dropped). Returns the new path, or null if ffmpeg is missing/failed. */
+async function ffmpegAudio(input: string, ext: 'mp3' | 'm4a', codec: string[]): Promise<string | null> {
+    const out = path.join(os.tmpdir(), `ytg-${randomUUID()}.${ext}`);
+    const ok = await runFfmpeg(['-y', '-i', input, '-vn', ...codec, out], 120_000);
+    if (ok) {
+        const st = await fs.promises.stat(out).catch(() => null);
+        if (st && st.size > 1024) return out;
+    }
     await fs.promises.unlink(out).catch(() => {});
     return null;
 }
 
-export async function fetchAudio(ytUrl: string): Promise<FetchedAudio> {
+/**
+ * Downloads the audio for a YouTube link and normalises it to something WhatsApp plays inline.
+ * `seconds` (track length, when known) lets us spot bloated files: >192 kbps is re-encoded to 128 kbps mp3.
+ */
+export async function fetchAudio(ytUrl: string, seconds?: number): Promise<FetchedAudio> {
     const info = await fetchMediaInfo('audio', ytUrl);
     let file;
     try {
         file = await downloadToTemp(info.url, {
-            maxBytes: MAX_AUDIO, totalMs: 3 * 60_000, hintExt: info.ext, defaultExt: 'bin',
+            maxBytes: MAX_AUDIO, totalMs: 4 * 60_000, hintExt: info.ext, defaultExt: 'bin',
         });
     } catch (e) {
         if (e instanceof TooBigError) throw new Error(`Audio is too large to send (${Math.round(e.bytes / MB)} MB)`);
         throw e;
     }
+    printLog('info', `[YTGRAB] audio downloaded: .${file.ext}, ${(file.bytes / MB).toFixed(1)} MB${seconds ? ` for ${seconds}s` : ''}`);
 
     const temps = [file.filePath];
-    let { filePath, ext } = file;
+    let { filePath, ext, bytes } = file;
+    const bloated = (b: number) => (seconds ? b > seconds * 24_000 : b > 12 * MB);
 
-    // WhatsApp only plays mp3/m4a/aac inline. Convert anything else (webm/opus/unknown) if ffmpeg exists.
-    if (!AUDIO_MIME[ext]) {
-        const mp3 = await convertToMp3(filePath);
-        if (mp3) { temps.push(mp3); filePath = mp3; ext = 'mp3'; }
-        else printLog('error', `[YTGRAB] got .${ext} audio and ffmpeg conversion failed/unavailable; sending as document`);
+    // An .mp4 from the "audio" endpoint is usually the full video. Keep just the audio track (stream copy = instant).
+    if (ext === 'mp4') {
+        const m4a = await ffmpegAudio(filePath, 'm4a', ['-c:a', 'copy']);
+        if (m4a) { temps.push(m4a); filePath = m4a; ext = 'm4a'; bytes = (await fs.promises.stat(m4a)).size; }
     }
+    // Non-playable container/codec, or a bloated file: re-encode to a lean mp3.
+    if (!AUDIO_MIME[ext] || bloated(bytes)) {
+        const mp3 = await ffmpegAudio(filePath, 'mp3', ['-c:a', 'libmp3lame', '-b:a', '128k']);
+        if (mp3) { temps.push(mp3); filePath = mp3; ext = 'mp3'; bytes = (await fs.promises.stat(mp3)).size; }
+        else if (!AUDIO_MIME[ext]) printLog('error', `[YTGRAB] got .${ext} audio and ffmpeg is unavailable/failed; sending as document`);
+    }
+    printLog('info', `[YTGRAB] audio final: .${ext}, ${(bytes / MB).toFixed(1)} MB`);
+
     const mimetype = AUDIO_MIME[ext];
-    return {
-        info, filePath, ext, temps,
-        mimetype: mimetype ?? 'application/octet-stream',
-        asDocument: !mimetype,
-    };
+    return { info, filePath, ext, bytes, temps, mimetype: mimetype ?? 'application/octet-stream', asDocument: !mimetype };
 }
 
 // ── Chat helper: one status message that gets edited instead of 3 separate ones ─
