@@ -36,9 +36,38 @@ try {
 }
 
 function extractUrl(text: string): string | null {
-    const pattern = urlRegexFn ? urlRegexFn() : /https?:\/\/[^\s]+/i;
+    const pattern = urlRegexFn ? urlRegexFn() : /(?:https?:\/\/|www\.)[^\s]+/i;
     // Strip trailing punctuation that may have been attached to the URL
-    return text.match(pattern)?.[0]?.replace(/[.,;:!?'")\]]+$/, '') ?? null;
+    const found = text.match(pattern)?.[0]?.replace(/[.,;:!?'")\]]+$/, '');
+    if (!found) return null;
+    // url-regex-safe also matches "www.youtube.com/..." with no protocol; plugins expect http(s)
+    return /^https?:\/\//i.test(found) ? found : `https://${found}`;
+}
+
+// ── Duplicate + concurrency guards ────────────────────────────────────────────
+// Same link re-posted within 45s is ignored, and at most 2 downloads run at once
+// (a phone/small VPS and a free-tier API both choke on 5 parallel downloads).
+
+const DEDUPE_MS = 45_000;
+const recent = new Map<string, number>();
+function seenRecently(key: string): boolean {
+    const now = Date.now();
+    for (const [k, t] of recent) if (now - t > DEDUPE_MS) recent.delete(k);
+    if (recent.has(key)) return true;
+    recent.set(key, now);
+    return false;
+}
+
+const MAX_CONCURRENT = 2;
+let active = 0;
+const waiters: Array<() => void> = [];
+async function acquire(): Promise<void> {
+    if (active < MAX_CONCURRENT) { active++; return; }
+    await new Promise<void>(resolve => waiters.push(resolve)); // slot is handed over on release
+}
+function release(): void {
+    const next = waiters.shift();
+    if (next) next(); else active--;
 }
 
 // ── Reaction helper ───────────────────────────────────────────────────────────
@@ -111,6 +140,8 @@ export async function handleGroupAutoDownload(
     // All guards passed. Own the message and delegate to the download gateway.
     // ─────────────────────────────────────────────────────────────────────────
 
+    if (seenRecently(`${chatId}|${url}`)) return true; // duplicate post: swallow silently
+
     printLog('info', `[AUTO-DL] Link from ${senderId.split('@')[0]}: ${url}`);
 
     // Instant ⏳ reaction — user sees the bot noticed the link immediately
@@ -124,15 +155,17 @@ export async function handleGroupAutoDownload(
         channelInfo,
     };
 
+    await acquire();
     try {
         // Hand off to plugins/download.ts — it sends its own status messages,
         // runs the DETECTORS list, and delegates to the platform-specific plugin.
         const downloadMod = await import('./download.js') as any;
         const handler     = downloadMod.default?.handler ?? downloadMod.handler;
-        await handler(sock, message, [url], delegateCtx);
+        const ok          = await handler(sock, message, [url], delegateCtx);
 
-        // ✅ reaction signals completion to the group
-        await react(sock, message, '✅');
+        // download.ts catches its own errors and returns false on failure,
+        // so only show ✅ when the download really happened.
+        await react(sock, message, ok === false ? '❌' : '✅');
 
     } catch (err: any) {
         // download.ts failed before it could send its own error message.
@@ -143,6 +176,8 @@ export async function handleGroupAutoDownload(
             text: `❌ Auto-download failed: ${err.message}`,
             ...channelInfo,
         }, { quoted: message });
+    } finally {
+        release();
     }
 
     return true;
