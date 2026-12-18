@@ -87,38 +87,57 @@ const STILL_BUSY = [
 ];
 const inFlight = new Set<string>();
 
+/** True while this person already has a song downloading in this chat. */
+export function isSongBusy(senderId: string, chatId: string): boolean {
+    return inFlight.has(`${senderId}__${chatId}`);
+}
+
 /**
- * If `text` is a "play me <song>" style request, handles it and returns a short description of what
- * the bot did (for the chat history). Returns null if it is NOT a song request, so the caller carries
- * on with normal chat. Never throws.
- *
- * The download runs in the background on purpose: it can take up to a couple of minutes, and the
- * chatbot holds a per-user lock while handling a turn. Detaching keeps that person's chat responsive.
+ * Starts a song download in the background (the caller has already checked isSongBusy).
+ * Detached on purpose: it can take up to a couple of minutes, and the chatbot holds a per-user lock
+ * while handling a turn. Returns a short description of what happened, for the chat history.
+ */
+export function startSongFromChat(
+    sock: any, message: any, chatId: string, senderId: string, query: string
+): string {
+    const key = `${senderId}__${chatId}`;
+    inFlight.add(key);
+    void sendSong(sock, message, chatId, query)
+        .catch(e => printLog('error', `[SONG] chat request crashed: ${e?.message}`))
+        .finally(() => inFlight.delete(key));
+    return `Sent them the song "${query}" (as audio).`;
+}
+
+/**
+ * Fast path (no language model): if `text` is a plain "play me <song>" request, handles it and returns
+ * what the bot said/did (for the chat history). Returns null if it is NOT a song request, or if it is
+ * a follow-up like "play it" that only the conversation can resolve, so the caller carries on with
+ * normal chat (where the model resolves it and asks for the song with a [[PLAY: ...]] tag).
+ * `hasContext` = there is earlier conversation (or a quoted message) to resolve "it" against.
+ * Never throws.
  */
 export async function handleSongChat(
-    sock: any, message: any, chatId: string, senderId: string, text: string
+    sock: any, message: any, chatId: string, senderId: string, text: string, hasContext = false
 ): Promise<string | null> {
     try {
         const intent = detectSongRequest(text);
         if (!intent) return null;
 
-        if (intent.kind === 'vague') {
-            await sock.sendMessage(chatId, { text: pick(ASK_WHICH) }, { quoted: message });
-            return 'Asked which song they want.';
+        if (intent.kind === 'reference' && hasContext) return null;   // let the model work out which song
+
+        if (intent.kind !== 'query') {
+            const line = pick(ASK_WHICH);
+            await sock.sendMessage(chatId, { text: line }, { quoted: message });
+            return line;
         }
 
-        const key = `${senderId}__${chatId}`;
-        if (inFlight.has(key)) {
-            await sock.sendMessage(chatId, { text: pick(STILL_BUSY) }, { quoted: message });
-            return "Said I'm still busy with their previous song.";
+        if (isSongBusy(senderId, chatId)) {
+            const line = pick(STILL_BUSY);
+            await sock.sendMessage(chatId, { text: line }, { quoted: message });
+            return line;
         }
 
-        inFlight.add(key);
-        void sendSong(sock, message, chatId, intent.query)
-            .catch(e => printLog('error', `[SONG] chat request crashed: ${e?.message}`))
-            .finally(() => inFlight.delete(key));
-
-        return `Sent them the song "${intent.query}" (as audio).`;
+        return startSongFromChat(sock, message, chatId, senderId, intent.query);
     } catch (e: any) {
         printLog('error', `[SONG] handleSongChat: ${e?.message}`);
         return null; // anything unexpected: fall back to normal chat rather than going silent
