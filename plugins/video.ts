@@ -1,124 +1,99 @@
 import type { BotContext } from '../types.js';
-import axios from 'axios';
-import yts from 'yt-search';
+import { printLog } from '../lib/print.js';
+import {
+    DEFAULT_VIDEO_QUALITY, extractYouTubeId, canonicalYouTubeUrl,
+    searchYouTube, fetchVideo, cleanupFiles, isGrabberWarm, safeName,
+} from '../lib/ytgrabber.js';
 
-const DL_API = 'https://api.malvintech.co.zw/api/download/savetube';
-const API_KEY = 'malvin-2LxgoPMYhJx1KyFHkC0T6acThSq1JoBVnS65cFng'; // 🔑 put your MalvinTech API key here
-
-const wait = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
-
-interface DownloadData {
-    download_url: string;
-    title: string;
-    thumbnail?: string;
-    duration?: string;
-    quality?: string;
-}
-
-const downloadWithRetry = async (
-    url: string,
-    quality: string = '426',
-    retries = 3
-): Promise<DownloadData> => {
-    for (let i = 0; i < retries; i++) {
-        try {
-            const { data } = await axios.get(DL_API, {
-                params: {
-                    url,
-                    type: 'video',
-                    quality,
-                    apikey: API_KEY
-                },
-                timeout: 120000
-            });
-
-            if (data?.status && data?.data?.download_url) {
-                return data.data as DownloadData;
-            }
-            throw new Error(data?.message || 'No download URL');
-        } catch (err) {
-            if (i === retries - 1) throw err;
-            console.log(`Download attempt ${i + 1} failed, retrying in 5s...`);
-            await wait(5000);
-        }
-    }
-    throw new Error('All download attempts failed');
-};
+const QUALITY_RE = /^(144|240|360|480|720|1080)p?$/i;
+const LOOKS_LIKE_URL = /^(https?:\/\/|www\.|m\.|youtu\.be\/|(?:music\.)?youtube\.com\/)/i;
 
 export default {
     command: 'video',
     aliases: ['ytmp4', 'ytvideo', 'ytdl'],
     category: 'download',
     description: 'Download YouTube videos by link or search',
-    usage: '.video <youtube link | search query>',
+    usage: '.video <youtube link | search query> [360|480|720|1080]',
 
-    async handler(sock: any, message: any, args: string[], context: BotContext) {
+    /**
+     * Returns true on success, false on failure.
+     * When called through the .download gateway (context.silent) failures are
+     * THROWN instead of messaged, so the gateway can show them on its own status
+     * message and the group auto-downloader can react ❌ instead of ✅.
+     */
+    async handler(sock: any, message: any, args: string[], context: BotContext): Promise<boolean> {
         const chatId = context.chatId || message.key.remoteJid;
-        const query = args.join(' ').trim();
+        const silent = Boolean(context.silent);
+        const reply = (text: string) => sock.sendMessage(chatId, { text }, { quoted: message });
 
-        if (!query) return sock.sendMessage(
-            chatId,
-            { text: '🎥 *What video do you want to download?*\nExample:\n.video Alan Walker Faded' },
-            { quoted: message }
-        );
+        // optional trailing quality, e.g. ".video faded alan walker 720"
+        const words = [...args];
+        let quality = DEFAULT_VIDEO_QUALITY;
+        if (words.length > 1 && QUALITY_RE.test(words[words.length - 1])) {
+            quality = words.pop()!.replace(/p$/i, '');
+        }
+        const query = words.join(' ').trim();
 
+        if (!query) {
+            await reply('🎥 *What video do you want to download?*\nExamples:\n.video Alan Walker Faded\n.video https://youtu.be/dQw4w9WgXcQ 720');
+            return false;
+        }
+
+        let temps: string[] = [];
         try {
-            let videoUrl: string;
-            let videoTitle: string | undefined;
-            let videoThumbnail: string | undefined;
+            let ytUrl: string;
+            let title: string | undefined;
+            let thumb: string | undefined;
 
-            if (query.startsWith('http://') || query.startsWith('https://')) {
-                videoUrl = query;
+            const id = extractYouTubeId(query);
+            if (id) {
+                ytUrl = canonicalYouTubeUrl(query)!;
+                thumb = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+            } else if (LOOKS_LIKE_URL.test(query)) {
+                throw new Error('Not a valid YouTube link');
             } else {
-                const { videos } = await yts(query);
-                if (!videos?.length) return sock.sendMessage(
-                    chatId,
-                    { text: '❌ No videos found!' },
-                    { quoted: message }
-                );
-                videoUrl = videos[0].url;
-                videoTitle = videos[0].title;
-                videoThumbnail = videos[0].thumbnail;
+                const found = await searchYouTube(query, { audioMode: false });
+                if (!found) throw new Error('No videos found (results were live streams or longer than 30 min)');
+                ytUrl = found.url;
+                title = found.title;
+                thumb = found.thumbnail;
             }
 
-            const validYT = videoUrl.match(
-                /(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|shorts\/|embed\/))([a-zA-Z0-9_-]{11})/
-            );
-            if (!validYT) return sock.sendMessage(
-                chatId,
-                { text: '❌ Not a valid YouTube link!' },
-                { quoted: message }
-            );
+            if (!silent) {
+                try {
+                    await sock.sendMessage(chatId, {
+                        image: { url: thumb! },
+                        caption: `🎬 *${title || query}*\n⬇️ Downloading ${quality}p...` +
+                            (isGrabberWarm() ? '' : '\n_(server is waking up, this can take up to a minute)_'),
+                    }, { quoted: message });
+                } catch { /* thumbnail is cosmetic */ }
+            }
 
-            const ytId = validYT[1];
-            const thumb = videoThumbnail || `https://i.ytimg.com/vi/${ytId}/sddefault.jpg`;
+            const video = await fetchVideo(ytUrl, quality);
+            temps = [video.filePath];
 
-            await sock.sendMessage(chatId, {
-                image: { url: thumb },
-                caption: context.silent
-                    ? `🎬 *${videoTitle || query}*`
-                    : `🎬 *${videoTitle || query}*\n⬇️ Downloading... *(may take up to 30s)*`
-            }, { quoted: message });
-
-            const videoData = await downloadWithRetry(videoUrl, '426');
-
-            await sock.sendMessage(chatId, {
-                video: { url: videoData.download_url },
-                mimetype: 'video/mp4',
-                fileName: `${videoData.title || videoTitle || 'video'}.mp4`,
-                caption: `🎬 *${videoData.title || videoTitle || 'Video'}*\n\n> _Groq™_*`
-            }, { quoted: message });
-
-        } catch (err: any) {
-            console.error('[VIDEO] Error:', err.message);
-            const reason = err.response?.status === 408
-                ? 'Download timed out. Try again.'
-                : err.message;
+            const name = title || video.info.title || 'Video';
+            const content = {
+                mimetype: video.mimetype,
+                fileName: `${safeName(name)}.${video.ext}`,
+                caption: `🎬 *${name}*\n\n> _Groq™_`,
+            };
             await sock.sendMessage(
                 chatId,
-                { text: `❌ Download failed!\nReason: ${reason}` },
+                video.asDocument
+                    ? { document: { url: video.filePath }, ...content }
+                    : { video: { url: video.filePath }, ...content },
                 { quoted: message }
             );
+            return true;
+
+        } catch (err: any) {
+            printLog('error', `[VIDEO] ${err.message}`);
+            if (silent) throw err;
+            await reply(`❌ Download failed!\nReason: ${err.message}`);
+            return false;
+        } finally {
+            await cleanupFiles(temps);
         }
     }
 };
