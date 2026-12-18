@@ -86,4 +86,4 @@ async function handleGoodbye(sock: any, chatId: string, message: any, match: str
 }
 
 export { handleWelcome, handleGoodbye };
-// This code handles welcome and goodbye messages in a WhatsApp group using the Baileys library.
+// This code handles all welcome and goodbye messages in a WhatsApp group using the Baileys library.
