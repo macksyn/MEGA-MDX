@@ -11,6 +11,7 @@ import {
 } from '../lib/grudge.js';
 import { fixTags, removeSelfTags, tag, toJid, type Taggable } from '../lib/tag.js';
 import { cleanLocation, cleanResponse, extractUserInfo } from '../lib/chatText.js';
+import { handleSongChat } from './song.js';
 import { classifyIntent, compressHistory, extractPreferences, extractQuotedContext, getClarificationHint, getConfidenceLevel, getIntentInstruction, summarizeGroupHistory, summarizeProfile, type ChatIntent } from '../lib/intentRouter.js';
 
 const MONGO_URL    = process.env.MONGO_URL;
@@ -1381,6 +1382,20 @@ export async function handleChatbotResponse(
                 await sendClosingReply(sock, chatId, message, cleanedMessage);
                 return;
             }
+
+  // ── Song requests: "play me <song>", "send me the song <x>", "i wanna hear <x>" ──
+            // Handled by plugins/song.ts, no language-model call. Returns null for anything that is
+            // not clearly a song request, so every other message flows on to normal chat untouched.
+            // Only the PERSONAL history is updated (not the shared group thread) so one member's song
+            // request doesn't leak into other people's replies.
+            const songTurn = await handleSongChat(sock, message, chatId, senderId, cleanedMessage);
+            if (songTurn) {
+                const who = profile.name || liveName(sock, senderId) || 'member';
+                const msg = cleanedMessage.length > HISTORY_TURN_CHAR_LIMIT ? cleanedMessage.slice(0, HISTORY_TURN_CHAR_LIMIT) + '...' : cleanedMessage;
+                await saveHistory(senderId, chatId, [...userMessages, `User (${who}): ${msg}`, `Bot: ${songTurn}`].slice(-8));
+                return;
+            }
+
 
             // ── OPT 4: typing starts NOW — before the DB work and the API call — and stays on ──
             // startTyping() swallows its own errors, so the un-awaited promise can never reject.
