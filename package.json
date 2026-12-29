@@ -80,7 +80,7 @@
     "pg": "^8.16.3",
     "qrcode": "^1.5.4",
     "ruhend-scraper": "*",
-    "sharp": "^0.35.3",
+    "sharp": "^0.35.6",
     "simple-git": "^3.30.0",
     "stickers-formatter": "^1.0.0",
     "syntax-error": "^1.4.0",
