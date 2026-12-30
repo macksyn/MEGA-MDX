@@ -80,7 +80,6 @@
     "pg": "^8.16.3",
     "qrcode": "^1.5.4",
     "ruhend-scraper": "*",
-    "sharp": "^0.35.6",
     "simple-git": "^3.30.0",
     "stickers-formatter": "^1.0.0",
     "syntax-error": "^1.4.0",
@@ -108,7 +107,6 @@
   "allowScripts": {
     "protobufjs@7.6.5": true,
     "better-sqlite3@12.6.2": true,
-    "sharp@0.35.3": true,
     "@whiskeysockets/baileys@7.2.4": true
   }
 }
